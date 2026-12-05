@@ -31,4 +31,13 @@ A million digits of π take about 1.5 s.
 `node test/digits.test.js` checks known prefixes in several bases and that the last digits don't
 change when more are computed.
 
-No build step, no dependencies: it's three static files.
+## How it draws
+
+- Each layer is a canvas drawn at a fixed scale. New steps are added to the visible one, and
+  zooming is a CSS transform on it, so nothing repaints the whole screen each frame.
+- When the walk next needs to zoom depends only on the walk, not on timing. So while one zoom
+  is showing, `render-worker.js` already renders the layer for the next one, off the main thread.
+- Once steps are a couple of pixels or less, they're plotted straight into a pixel buffer
+  rather than stroked as thousands of tiny anti-aliased path segments.
+
+No build step, no dependencies: just static files.

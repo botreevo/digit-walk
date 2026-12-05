@@ -1,32 +1,37 @@
 'use strict';
 // Digit Walk: each digit of a constant, written in a chosen base, is one step.
+//
+// Rendering: each layer is a <canvas> drawn at a fixed transform. New steps are stroked onto
+// the visible layer, and zooming is a CSS transform on it, so the page never repaints the
+// whole screen per frame. Where the walk will next need to zoom depends only on the walk, so
+// the layer for the next zoom is rendered in advance by a worker (render-worker.js).
 
 const $ = id => document.getElementById(id);
-const canvas = $('c');
-const ctx = canvas.getContext('2d');
 
 const NAMES = { pi: 'π', e: 'e', sqrt2: '√2', sqrt3: '√3', phi: 'φ', ln2: 'ln 2', champernowne: 'Champernowne', random: 'random digits' };
 const DEFAULTS = { c: 'pi', b: 10, d: 'abs', n: 100000, pace: 5, col: 'log', cyc: 1, glow: 0 };
 const C0 = 10;            // progress scale: log10(1 + n / C0), so the first steps are near-linear
-const MARGIN = 0.15;      // start a zoom when the head comes this close (fraction of min(w, h)) to the edge
-const HARD_MARGIN = 0.05; // during a zoom, the walk waits if it gets this close to the target view's edge
+const MARGIN = 0.15;      // zoom when the head comes this close (fraction of min(w, h)) to the edge
 const REFIT = 0.55;       // after a zoom the walk fills this fraction of the view
 const zoomMs = () => Math.min(500, Math.max(150, cfg.pace * 90));
-const CHUNK = 200000;     // segments re-rendered per frame
 
 let W = 0, H = 0, dpr = 1;
-let layer = document.createElement('canvas');   // crisp render of steps [0, nDrawn) at transform TL
-let spare = document.createElement('canvas');   // target of the current re-render job
-const overlay = document.createElement('canvas'); // steps taken during a zoom, drawn at the zoom's target
-let lctx = layer.getContext('2d');
+const pool = [...document.querySelectorAll('canvas.layer')];   // 3: current, previous (during a zoom), next
 
 const cfg = { ...DEFAULTS };
 const st = {
   digits: null, N: 0, xs: null, ys: null,
-  nDrawn: 0, p: 0, playing: true,
-  bbox: null, TL: null, s0: 1,
-  vp: { x0: 0, y0: 0, x1: 1, y1: 1 },  // the part of the canvas the walk is fitted into
-  zoom: null,  // { from, to, t0, dur, job, blocked }
+  nDrawn: 0, p: 0, playing: true, s0: 1,
+  vp: { x0: 0, y0: 0, x1: 1, y1: 1 },  // the part of the screen the walk is fitted into
+  gen: 0,          // bumped whenever pending renders become stale
+  cur: null,       // layer { el, g, T, n } that new steps go onto
+  prev: null,      // layer shown while zooming out of it
+  next: null,      // upcoming zoom { i, T, layer }: at step i the view moves to T
+  sbb: null,       // bounding box of the steps scanned so far for upcoming zooms
+  V: null,         // the view being shown
+  anim: null,      // { from, to, t0, dur }
+  waiting: false,  // a layer the walk needs is still being rendered
+  framed: false,
 };
 
 // ---------- settings <-> URL hash ----------
@@ -115,6 +120,7 @@ async function load() {
   st.digits = digits;
   st.N = digits.length;
   buildPath();
+  sendPath();
   buildTicks();
   restart();
 }
@@ -166,143 +172,201 @@ function bboxTo(n) {
   return bb;
 }
 
-// ---------- colour ----------
-
-const HUES = Array.from({ length: 360 }, (_, h) => `hsl(${h} 90% 62%)`);
-
-function hueOf(i) {
-  const t = cfg.col === 'log' ? Math.log10(i + 1) * cfg.cyc : (i / st.N) * cfg.cyc;
-  return Math.floor((t - Math.floor(t)) * 360) % 360;
-}
-
-// ---------- drawing ----------
+// ---------- rendering ----------
 
 function lineWidth(s) { return Math.max(0.8 * dpr, Math.min(3 * dpr, s * 0.1)); }
+const PIX_S = 2.5;   // pixel mode below this many CSS px per step
+const params = s => ({
+  col: cfg.col, cyc: cfg.cyc, N: st.N || cfg.n, glow: cfg.glow, lw: lineWidth(s),
+  pix: s < PIX_S * dpr, pen: Math.max(1, Math.round(lineWidth(s))),
+});
 
-function prep(g) {
-  g.lineCap = 'round';
-  g.lineJoin = 'round';
-  g.globalCompositeOperation = cfg.glow ? 'lighter' : 'source-over';
-  g.globalAlpha = cfg.glow ? 0.45 : 1;
-}
-
-// Stroke segments i0..i1-1 (point i to point i + 1) onto g, batched by colour.
-function renderRange(g, T, i0, i1) {
-  if (i1 <= i0) return;
-  prep(g);
-  g.lineWidth = lineWidth(T.s);
-  const xs = st.xs, ys = st.ys, s = T.s, ox = T.ox, oy = T.oy;
-  let hue = hueOf(i0);
-  g.strokeStyle = HUES[hue];
-  g.beginPath();
-  g.moveTo(xs[i0] * s + ox, oy - ys[i0] * s);
-  for (let i = i0; i < i1; i++) {
-    const h = hueOf(i);
-    if (h !== hue) {
-      g.stroke();
-      hue = h;
-      g.strokeStyle = HUES[h];
-      g.beginPath();
-      g.moveTo(xs[i] * s + ox, oy - ys[i] * s);
-    }
-    g.lineTo(xs[i + 1] * s + ox, oy - ys[i + 1] * s);
-  }
-  g.stroke();
-}
-
-function sizeCanvas(c) { c.width = W; c.height = H; }
-
-function resize() {
-  dpr = window.devicePixelRatio || 1;
-  W = Math.round(innerWidth * dpr);
-  H = Math.round(innerHeight * dpr);
-  for (const c of [canvas, layer, spare, overlay]) sizeCanvas(c);
-  lctx = layer.getContext('2d');
-  // Keep the walk clear of the panel on wide screens and of the HUD at the bottom.
-  const hidden = document.body.classList.contains('hide-ui');
-  const panel = $('panel').getBoundingClientRect();
-  const left = !hidden && innerWidth >= 900 ? panel.right + 8 : 0;
-  st.vp = { x0: left * dpr, y0: 0, x1: W, y1: H - (hidden ? 0 : 80 * dpr) };
-  st.s0 = Math.min(st.vp.x1 - st.vp.x0, st.vp.y1 - st.vp.y0) / 24;
-  if (st.xs) jumpTo(st.nDrawn, true);
-}
-
-// Start re-rendering [0, nDrawn) at transform `to`, animating the view from `from` over `dur` ms.
-function startZoom(from, to, dur) {
-  const g = spare.getContext('2d');
+// A layer for steps [0, n) at T, from a render result ({ bitmap } or { pixels }) or empty.
+function makeLayer(T, n, res) {
+  const used = [st.cur, st.prev, st.next && st.next.layer].filter(Boolean).map(l => l.el);
+  const el = pool.find(c => !used.includes(c));
+  const g = el.getContext('2d');
   g.globalCompositeOperation = 'source-over';
+  g.globalAlpha = 1;
   g.clearRect(0, 0, W, H);
-  overlay.getContext('2d').clearRect(0, 0, W, H);
-  st.zoom = { from, to, t0: performance.now(), dur, job: { g, i: 0, end: st.nDrawn }, blocked: false };
+  const layer = { el, g, T, n, pix: null };
+  if (params(T.s).pix) {
+    const buf = res && res.pixels ? new Uint8ClampedArray(res.pixels) : new Uint8ClampedArray(W * H * 4);
+    layer.pix = { buf, img: new ImageData(buf, W, H) };
+    if (res) g.putImageData(layer.pix.img, 0, 0);
+  } else if (res && res.bitmap) {
+    g.drawImage(res.bitmap, 0, 0);
+    if (res.bitmap.close) res.bitmap.close();
+  }
+  return layer;
 }
 
-function stepZoom(now) {
-  const z = st.zoom;
-  const job = z.job;
-  if (job.i < job.end) {
-    const j = Math.min(job.end, job.i + CHUNK);
-    renderRange(job.g, z.to, job.i, j);
-    job.i = j;
+// Whole-layer renders go to the worker one at a time; results for a stale generation are dropped.
+let rw = null, rwBusy = null, rwSeq = 0;
+const rwQueue = [];
+function startRenderWorker() {
+  try {
+    if (typeof OffscreenCanvas === 'undefined') throw new Error('no OffscreenCanvas');
+    rw = new Worker('render-worker.js');
+    rw.onmessage = e => renderDone(e.data);
+    rw.onerror = e => { console.warn('render worker failed, rendering on the main thread', e.message); rw = null; rwBusy = null; pumpRenders(); };
+  } catch (e) {
+    console.warn('rendering on the main thread:', e.message);
   }
-  const k = z.dur > 0 ? Math.min(1, (now - z.t0) / z.dur) : 1;
-  const e = 1 - (1 - k) ** 3;   // ease out: respond at once, settle gently
-  const a = centreOf(z.from), b = centreOf(z.to);
-  const s = z.from.s * (z.to.s / z.from.s) ** e;
-  const view = centred(a.x + (b.x - a.x) * e, a.y + (b.y - a.y) * e, s);
-  if (k >= 1 && job.i >= job.end) {
-    job.g.globalCompositeOperation = cfg.glow ? 'lighter' : 'source-over';
-    job.g.globalAlpha = 1;
-    job.g.drawImage(overlay, 0, 0);
-    [layer, spare] = [spare, layer];
-    lctx = layer.getContext('2d');
-    st.TL = z.to;
-    st.zoom = null;
-    return st.TL;
+}
+function sendPath() {
+  if (!rw) return;
+  const xs = st.xs.slice(), ys = st.ys.slice();
+  rw.postMessage({ type: 'path', xs, ys }, [xs.buffer, ys.buffer]);
+}
+function requestRender(T, n, onDone) {
+  rwQueue.push({ id: ++rwSeq, gen: st.gen, T, n, P: params(T.s), onDone });
+  pumpRenders();
+}
+function pumpRenders() {
+  if (rwBusy) return;
+  let job;
+  while ((job = rwQueue.shift()) && job.gen !== st.gen);
+  if (!job) return;
+  rwBusy = job;
+  if (rw) {
+    rw.postMessage({ type: 'render', id: job.id, W, H, T: job.T, n: job.n, P: job.P });
+  } else {
+    setTimeout(() => {   // fallback: same work on this thread
+      if (job.P.pix) {
+        const buf = new Uint8ClampedArray(W * H * 4);
+        plotRange(buf, W, H, st.xs, st.ys, job.T, 0, job.n, job.P);
+        renderDone({ id: job.id, pixels: buf.buffer });
+        return;
+      }
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      renderRange(c.getContext('2d'), st.xs, st.ys, job.T, 0, job.n, job.P);
+      renderDone({ id: job.id, bitmap: c });
+    });
   }
-  return view;
+}
+function renderDone(res) {
+  const job = rwBusy;
+  rwBusy = null;
+  if (job && job.id === res.id && job.gen === st.gen) job.onDone(res);
+  else if (res.bitmap && res.bitmap.close) res.bitmap.close();
+  pumpRenders();
 }
 
-// Advance the walk to `target`, drawing at T onto g. Stops early and returns true if the head nears the edge.
-function advanceTo(target, T, g, margin) {
-  const xs = st.xs, ys = st.ys, bb = st.bbox, vp = st.vp;
-  const m = margin * Math.min(vp.x1 - vp.x0, vp.y1 - vp.y0);
-  const start = st.nDrawn;
-  let i = start, escaped = false;
-  while (i < target) {
+// Starting from step i with the view at T, find the step at which the head nears the edge,
+// and the view to move to then. null if the walk ends first.
+function scanNext(i, T) {
+  const xs = st.xs, ys = st.ys, bb = st.sbb, vp = st.vp;
+  const m = MARGIN * Math.min(vp.x1 - vp.x0, vp.y1 - vp.y0);
+  while (i < st.N) {
     i++;
     const x = xs[i], y = ys[i];
     if (x < bb.x0) bb.x0 = x; else if (x > bb.x1) bb.x1 = x;
     if (y < bb.y0) bb.y0 = y; else if (y > bb.y1) bb.y1 = y;
     const X = x * T.s + T.ox, Y = T.oy - y * T.s;
-    if (X < vp.x0 + m || X > vp.x1 - m || Y < vp.y0 + m || Y > vp.y1 - m) { escaped = true; break; }
+    if (X < vp.x0 + m || X > vp.x1 - m || Y < vp.y0 + m || Y > vp.y1 - m) return { i, T: fit(bb, REFIT, T.s), layer: null };
   }
-  renderRange(g, T, start, i);
-  st.nDrawn = i;
-  return escaped;
+  return null;
 }
 
-function jumpTo(n, clear) {
-  n = Math.max(0, Math.min(st.N, Math.round(n)));
-  const back = n < st.nDrawn;
+// Plan the next zoom and have its layer rendered ahead of time.
+function planNext(i, T) {
+  const nx = st.next = scanNext(i, T);
+  if (nx) requestRender(nx.T, nx.i, bm => { if (st.next === nx) nx.layer = makeLayer(nx.T, nx.i, bm); });
+}
+
+// Show steps [0, n) at transform T, rendered from scratch.
+function rebase(n, T) {
+  st.gen++;
   st.nDrawn = n;
-  st.framed = n >= st.N;   // a jump already frames the walk
   st.p = progressOf(n);
-  st.bbox = bboxTo(n);
-  const to = fit(st.bbox, n < 50 ? 1 : 0.8, st.s0);
-  if (back || clear) lctx.clearRect(0, 0, W, H);   // don't show steps from the future
-  startZoom(st.TL || to, to, 0);
+  st.framed = n >= st.N;
+  st.prev = null;
+  st.next = null;
+  st.anim = null;
+  st.sbb = bboxTo(n);
+  const done = bm => {
+    st.cur = makeLayer(T, n, bm);
+    st.V = T;
+    st.waiting = false;
+    planNext(n, T);
+  };
+  if (n === 0) { st.cur = null; done(null); return; }
+  st.waiting = true;   // keep showing the old layer until the new one arrives
+  requestRender(T, n, done);
+}
+
+function append(a, b) {
+  for (const l of [st.cur, st.prev]) {
+    if (!l) continue;
+    const P = params(l.T.s);
+    if (l.pix) {
+      const r = plotRange(l.pix.buf, W, H, st.xs, st.ys, l.T, a, b, P);
+      if (r) l.g.putImageData(l.pix.img, 0, 0, r.x, r.y, r.w, r.h);
+    } else {
+      renderRange(l.g, st.xs, st.ys, l.T, a, b, P);
+    }
+    l.n = b;
+  }
+}
+
+function startAnim(to, dur) { st.anim = { from: st.V, to, t0: performance.now(), dur }; }
+
+// Advance the walk to step `target`. Returns false if it had to stop at a zoom whose layer isn't ready.
+function advanceTo(target) {
+  while (st.nDrawn < target) {
+    const nx = st.next;
+    const stop = nx ? Math.min(target, nx.i) : target;
+    append(st.nDrawn, stop);
+    st.nDrawn = stop;
+    if (nx && stop === nx.i) {
+      if (!nx.layer) return false;
+      st.prev = st.cur;          // shown, shrinking, while the view zooms out
+      st.cur = nx.layer;
+      st.next = null;
+      startAnim(nx.T, zoomMs());
+      planNext(nx.i, nx.T);
+    }
+  }
+  return true;
+}
+
+function jumpTo(n) {
+  n = Math.max(0, Math.min(st.N, Math.round(n)));
+  rebase(n, fit(bboxTo(n), n < 50 ? 1 : 0.8, st.s0));
 }
 
 function restart() {
-  st.framed = false;
-  st.nDrawn = 0;
-  st.p = 0;
-  st.bbox = { x0: 0, x1: 0, y0: 0, y1: 0 };
-  st.TL = centred(0, 0, st.s0);
-  st.zoom = null;
-  lctx.globalCompositeOperation = 'source-over';
-  lctx.clearRect(0, 0, W, H);
+  rebase(0, centred(0, 0, st.s0));
   setPlaying(true);
+}
+
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  W = Math.round(innerWidth * dpr);
+  H = Math.round(innerHeight * dpr);
+  for (const c of pool) { c.width = W; c.height = H; }
+  // Keep the walk clear of the panel (beside it on wide screens, below it when collapsed on
+  // narrow ones) and of the HUD at the bottom.
+  const hidden = document.body.classList.contains('hide-ui');
+  const panel = $('panel').getBoundingClientRect();
+  const collapsed = $('panel').classList.contains('collapsed');
+  const left = !hidden && innerWidth >= 900 ? panel.right + 8 : 0;
+  const top = !hidden && innerWidth < 900 && collapsed ? panel.bottom + 4 : 0;
+  st.vp = { x0: left * dpr, y0: top * dpr, x1: W, y1: H - (hidden ? 0 : 80 * dpr) };
+  st.s0 = Math.min(st.vp.x1 - st.vp.x0, st.vp.y1 - st.vp.y0) / 24;
+  if (st.xs) {
+    st.cur = st.prev = null;   // resizing cleared every canvas
+    jumpTo(st.nDrawn);
+  }
+}
+
+// Colour settings changed: re-render where we are, at the view we're heading to.
+function rerender() {
+  paintBar();
+  if (!st.xs || !st.cur) return;
+  rebase(st.nDrawn, st.anim ? st.anim.to : st.cur.T);
 }
 
 // ---------- pacing / progress (log scale) ----------
@@ -315,62 +379,69 @@ function setPlaying(on) {
   $('play').textContent = on ? 'Pause' : st.nDrawn >= st.N ? 'Replay' : 'Play';
 }
 
+
 // ---------- frame loop ----------
 
 let last = performance.now();
+const shownTransform = new Map();
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   requestAnimationFrame(frame);
-  if (!st.xs) return;
+  if (!st.xs || !st.V) return;
 
-  // The walk keeps going during a zoom (drawn on the overlay at the zoom's target)
-  // unless it reaches the edge of that target too; then it waits for the zoom to land.
-  if (st.playing && st.nDrawn < st.N && !(st.zoom && st.zoom.blocked)) {
+  if (st.playing && !st.waiting && st.nDrawn < st.N) {
     st.p = Math.min(1, st.p + dt / (cfg.pace * Math.log10(1 + st.N / C0)));
     const target = st.p >= 1 ? st.N : Math.min(st.N, Math.floor(stepsAt(st.p)));
-    if (st.zoom) {
-      st.zoom.blocked = advanceTo(target, st.zoom.to, overlay.getContext('2d'), HARD_MARGIN);
-    } else if (advanceTo(target, st.TL, lctx, MARGIN)) {
-      startZoom(st.TL, fit(st.bbox, REFIT, st.TL.s), zoomMs());
-    }
+    if (!advanceTo(target)) st.p = progressOf(st.nDrawn);   // wait for the next layer
     if (st.nDrawn >= st.N) setPlaying(false);
   }
   // Finished (and any zoom has landed): ease in to frame the whole walk, once.
-  if (st.nDrawn >= st.N && !st.zoom && !st.framed) {
+  if (st.nDrawn >= st.N && !st.anim && !st.waiting && !st.framed) {
     st.framed = true;
-    startZoom(st.TL, fit(st.bbox, 0.9, st.s0), 1200);
-  }
-  const zooming = st.zoom;
-  const view = zooming ? stepZoom(now) : st.TL;
-
-  ctx.globalCompositeOperation = 'source-over';
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, W, H);
-  // The layer was drawn at TL; show it at `view`.
-  const k = view.s / st.TL.s;
-  ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(layer, view.ox - st.TL.ox * k, view.oy - st.TL.oy * k, W * k, H * k);
-  if (st.zoom) {
-    const T = st.zoom.to, k2 = view.s / T.s;
-    ctx.drawImage(overlay, view.ox - T.ox * k2, view.oy - T.oy * k2, W * k2, H * k2);
+    const T = fit(bboxTo(st.N), 0.9, st.s0), gen = st.gen;
+    requestRender(T, st.N, bm => {
+      if (gen !== st.gen) return;
+      const layer = makeLayer(T, st.N, bm);
+      st.prev = st.cur;
+      st.cur = layer;
+      startAnim(T, 1200);
+    });
   }
 
-  // Origin and head markers.
+  if (st.anim) {
+    const a = st.anim;
+    const k = a.dur > 0 ? Math.min(1, (now - a.t0) / a.dur) : 1;
+    const e = 1 - (1 - k) ** 3;   // ease out: respond at once, settle gently
+    const c0 = centreOf(a.from), c1 = centreOf(a.to);
+    st.V = centred(c0.x + (c1.x - c0.x) * e, c0.y + (c1.y - c0.y) * e, a.from.s * (a.to.s / a.from.s) ** e);
+    if (k >= 1) { st.V = a.to; st.anim = null; st.prev = null; }
+  }
+
+  // Show one layer, scaled by CSS from the transform it was drawn at to the current view.
+  // Prefer the one drawn at the larger scale: shrinking keeps it sharp.
+  const shown = st.prev && st.prev.T.s >= (st.cur ? st.cur.T.s : 0) ? st.prev : st.cur;
+  const V = st.V;
+  for (const c of pool) {
+    const on = shown && c === shown.el;
+    let css = 'hidden';
+    if (on) {
+      const k = V.s / shown.T.s;
+      css = `matrix(${k},0,0,${k},${(V.ox - shown.T.ox * k) / dpr},${(V.oy - shown.T.oy * k) / dpr})`;
+    }
+    if (shownTransform.get(c) !== css) {
+      shownTransform.set(c, css);
+      c.style.visibility = on ? 'visible' : 'hidden';
+      if (on) c.style.transform = css;
+    }
+  }
   const n = st.nDrawn;
-  const ox = view.ox, oy = view.oy;
-  ctx.fillStyle = '#fff6';
-  ctx.beginPath(); ctx.arc(ox, oy, 2 * dpr, 0, 2 * Math.PI); ctx.fill();
-  const hx = st.xs[n] * view.s + view.ox, hy = view.oy - st.ys[n] * view.s;
-  ctx.shadowColor = '#fff';
-  ctx.shadowBlur = 12 * dpr;
-  ctx.fillStyle = '#fff';
-  ctx.beginPath(); ctx.arc(hx, hy, 3 * dpr, 0, 2 * Math.PI); ctx.fill();
-  ctx.shadowBlur = 0;
+  $('head').style.transform = `translate(${(st.xs[n] * V.s + V.ox) / dpr}px,${(V.oy - st.ys[n] * V.s) / dpr}px)`;
+  $('origin').style.transform = `translate(${V.ox / dpr}px,${V.oy / dpr}px)`;
 
   updateHud();
 }
+
 
 // ---------- HUD ----------
 
@@ -397,7 +468,7 @@ function updateHud() {
 // The progress bar shows the walk's own colours at each point of the (log) scale.
 function paintBar() {
   const stops = [];
-  for (let k = 0; k <= 80; k++) stops.push(`hsl(${hueOf(Math.round(stepsAt(k / 80)))} 90% 62%) ${(k / 0.8).toFixed(2)}%`);
+  for (let k = 0; k <= 80; k++) stops.push(`hsl(${hueOf(Math.round(stepsAt(k / 80)), params(1))} 90% 62%) ${(k / 0.8).toFixed(2)}%`);
   $('fill').style.background = `linear-gradient(90deg, ${stops.join(', ')})`;
 }
 
@@ -496,16 +567,15 @@ function togglePlay() {
   else setPlaying(!st.playing);
 }
 
-function rerender() {
-  if (!st.xs) return;
-  paintBar();
-  const z = st.zoom;
-  if (z) { startZoom(z.from, z.to, z.dur); st.zoom.t0 = z.t0; } else startZoom(st.TL, st.TL, 0);
-}
 
+if (innerWidth < 600) {   // on phones, start with the panel out of the way
+  $('panel').classList.add('collapsed');
+  $('toggle').textContent = '+';
+}
 readHash();
 syncControls();
 bind();
+startRenderWorker();
 resize();
 load();
 requestAnimationFrame(frame);
