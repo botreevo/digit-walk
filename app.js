@@ -222,7 +222,7 @@ function resize() {
   const hidden = document.body.classList.contains('hide-ui');
   const panel = $('panel').getBoundingClientRect();
   const left = !hidden && innerWidth >= 900 ? panel.right + 8 : 0;
-  st.vp = { x0: left * dpr, y0: 0, x1: W, y1: H - (hidden ? 0 : 64 * dpr) };
+  st.vp = { x0: left * dpr, y0: 0, x1: W, y1: H - (hidden ? 0 : 80 * dpr) };
   st.s0 = Math.min(st.vp.x1 - st.vp.x0, st.vp.y1 - st.vp.y0) / 24;
   if (st.xs) jumpTo(st.nDrawn, true);
 }
@@ -285,6 +285,7 @@ function jumpTo(n, clear) {
   n = Math.max(0, Math.min(st.N, Math.round(n)));
   const back = n < st.nDrawn;
   st.nDrawn = n;
+  st.framed = n >= st.N;   // a jump already frames the walk
   st.p = progressOf(n);
   st.bbox = bboxTo(n);
   const to = fit(st.bbox, n < 50 ? 1 : 0.8, st.s0);
@@ -293,6 +294,7 @@ function jumpTo(n, clear) {
 }
 
 function restart() {
+  st.framed = false;
   st.nDrawn = 0;
   st.p = 0;
   st.bbox = { x0: 0, x1: 0, y0: 0, y1: 0 };
@@ -332,10 +334,12 @@ function frame(now) {
     } else if (advanceTo(target, st.TL, lctx, MARGIN)) {
       startZoom(st.TL, fit(st.bbox, REFIT, st.TL.s), zoomMs());
     }
-    if (st.nDrawn >= st.N) {
-      setPlaying(false);
-      if (!st.zoom) startZoom(st.TL, fit(st.bbox, 0.9, st.s0), 1200);   // finished: frame the whole walk
-    }
+    if (st.nDrawn >= st.N) setPlaying(false);
+  }
+  // Finished (and any zoom has landed): ease in to frame the whole walk, once.
+  if (st.nDrawn >= st.N && !st.zoom && !st.framed) {
+    st.framed = true;
+    startZoom(st.TL, fit(st.bbox, 0.9, st.s0), 1200);
   }
   const zooming = st.zoom;
   const view = zooming ? stepZoom(now) : st.TL;

@@ -36,7 +36,7 @@
   #compass { display: block; margin: 8px auto 0; }
   .hint { color: #666; font-size: 11px; margin-top: 8px; }
   .hint a { color: #888; }
-  #hud { position: fixed; left: 0; right: 0; bottom: 28px; text-align: center; pointer-events: none;
+  #hud { position: fixed; left: 0; right: 0; bottom: 40px; text-align: center; pointer-events: none;
     font-variant-numeric: tabular-nums; text-shadow: 0 0 4px #000, 0 0 8px #000; }
   #ticker { font: 15px/1.3 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: .08em; color: #777;
     white-space: nowrap; overflow: hidden; }
@@ -46,6 +46,7 @@
   #track { position: absolute; left: 0; right: 0; top: 5px; height: 4px; background: #222; border-radius: 2px; }
   #fill { position: absolute; left: 0; right: 0; top: 0; bottom: 0; border-radius: 2px; clip-path: inset(0 100% 0 0); }
   .tick { position: absolute; top: -2px; width: 1px; height: 8px; background: #555; }
+  .tick:last-child span { left: auto; right: 0; transform: none; }
   .tick span { position: absolute; bottom: 9px; left: 50%; transform: translateX(-50%); font-size: 9px; color: #555; white-space: nowrap; }
   #tip { position: fixed; bottom: 26px; padding: 2px 6px; background: #000c; border: 1px solid #333; border-radius: 4px;
     font-size: 11px; display: none; pointer-events: none; transform: translateX(-50%); }
@@ -79,8 +80,8 @@
     <div class="split"><input type="range" id="base" min="2" max="64" step="1" value="10"><span class="val" id="baseVal">10</span></div></div>
   <div class="row"><label for="dir">Directions</label>
     <select id="dir">
-      <option value="abs">Absolute: digit → heading</option>
-      <option value="turn">Turtle: digit → turn</option>
+      <option value="abs">Heading</option>
+      <option value="turn">Turtle</option>
     </select></div>
   <div class="row"><label for="steps">Steps</label>
     <select id="steps">
@@ -93,13 +94,13 @@
     <div class="split"><input type="range" id="pace" min="1" max="20" step="0.5" value="5"><span class="val" id="paceVal"></span></div></div>
   <div class="row"><label for="colour">Colour</label>
     <select id="colour">
-      <option value="log">Cycles per decade (log)</option>
-      <option value="lin">Cycles over walk (linear)</option>
+      <option value="log">Log (per decade)</option>
+      <option value="lin">Linear (whole walk)</option>
     </select></div>
   <div class="row"><label for="cycles">Cycles</label>
     <div class="split"><input type="range" id="cycles" min="0.25" max="4" step="0.25" value="1"><span class="val" id="cyclesVal"></span></div></div>
   <div class="row"><label for="glow">Additive</label>
-    <div class="split"><input type="checkbox" id="glow" style="flex:0"><span style="color:#777">brighter where it revisits</span></div></div>
+    <div class="split"><input type="checkbox" id="glow" style="flex:none;margin:0"><span style="color:#777">brighter where it revisits</span></div></div>
   <div class="buttons"><button id="play">Pause</button><button id="restart">Restart</button></div>
   <canvas id="compass" width="200" height="200" style="width:100px;height:100px" title="Which digit points where"></canvas>
   <div class="hint">Space: play/pause · R: restart · H: hide UI<br>Click or drag the bar at the bottom to scrub (log scale).
